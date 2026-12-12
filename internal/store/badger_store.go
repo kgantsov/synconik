@@ -3,6 +3,7 @@ package store
 import (
 	"fmt"
 	"strings"
+	"time"
 
 	"github.com/dgraph-io/badger/v4"
 	"github.com/kgantsov/synconik/internal/entity"
@@ -11,6 +12,10 @@ import (
 
 const (
 	FILES_BUCKET = "files"
+	// Uploads in progress. Separate from FILES_BUCKET because a claim is not a
+	// record of a synced file: it is deliberately short-lived, and it is wiped
+	// at startup while the files bucket never is.
+	CLAIMS_BUCKET = "claims"
 )
 
 type BadgerStore struct {
@@ -103,6 +108,79 @@ func (s *BadgerStore) SaveFile(path string, file *entity.File) error {
 
 func (s *BadgerStore) DeleteFile(path string) error {
 	return s.Delete(FILES_BUCKET, path)
+}
+
+// ClaimFile takes the upload claim for `path` if it is free.
+//
+// Read and write happen in one `Update` transaction so two workers cannot both
+// see it free. Badger detects write conflicts between concurrent transactions,
+// and a conflict means the other caller got there first — which is a lost
+// race, not an error.
+func (s *BadgerStore) ClaimFile(path string) (bool, error) {
+	claimed := false
+	err := s.db.Update(func(txn *badger.Txn) error {
+		key := getKey(CLAIMS_BUCKET, path)
+		_, err := txn.Get(key)
+		if err == nil {
+			// Already claimed by someone else.
+			return nil
+		}
+		if err != badger.ErrKeyNotFound {
+			return err
+		}
+		claimed = true
+		// The value is only ever read by a human looking at the database.
+		return txn.Set(key, []byte(time.Now().UTC().Format(time.RFC3339)))
+	})
+	if err == badger.ErrConflict {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return claimed, nil
+}
+
+func (s *BadgerStore) ReleaseFile(path string) error {
+	return s.Delete(CLAIMS_BUCKET, path)
+}
+
+// ClearClaims removes every claim.
+func (s *BadgerStore) ClearClaims() error {
+	prefix := []byte(fmt.Sprintf("%s:", CLAIMS_BUCKET))
+
+	var keys [][]byte
+	err := s.db.View(func(txn *badger.Txn) error {
+		opts := badger.DefaultIteratorOptions
+		// Keys only: the values are timestamps nothing reads.
+		opts.PrefetchValues = false
+		it := txn.NewIterator(opts)
+		defer it.Close()
+
+		for it.Seek(prefix); it.ValidForPrefix(prefix); it.Next() {
+			keys = append(keys, it.Item().KeyCopy(nil))
+		}
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+
+	// Deleted outside the iteration: Badger forbids writing through a read-only
+	// transaction, and an iterator in an Update txn does not see its own writes.
+	for _, key := range keys {
+		if err := s.db.Update(func(txn *badger.Txn) error {
+			return txn.Delete(key)
+		}); err != nil {
+			return err
+		}
+	}
+	if len(keys) > 0 {
+		log.Info().
+			Str("service", "store").
+			Msgf("Cleared %d stale upload claim(s) left by a previous run", len(keys))
+	}
+	return nil
 }
 
 // ListFiles iterates the files bucket and returns every stored file with its

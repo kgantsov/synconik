@@ -137,6 +137,26 @@ func (s *Scanner) start() {
 	for {
 		select {
 		case <-ticker.C:
+			// Never start a pass while the previous one's uploads are still in
+			// flight.
+			//
+			// A file is only recorded as synced once its transfer finishes, so
+			// an overlapping pass re-walked the same tree and queued the same
+			// files again — which is how one 25 MB frame reached the bucket
+			// seven times. The store's upload claim is what makes a duplicate
+			// impossible; this stops the pointless re-walking and re-queueing
+			// that produced it in the first place.
+			//
+			// Waiting here rather than at the end of `Scan()` keeps `Scan()`
+			// doing one job — queueing — so a caller can still drain the queue
+			// after it returns. It also covers the initial pass that `Start()`
+			// runs, without blocking `Start()` itself and holding up the rest
+			// of the daemon through a long backfill.
+			//
+			// A backfill that outlasts the interval simply means fewer scans:
+			// Go's ticker drops ticks while the receiver is busy rather than
+			// queueing them up.
+			s.wg.Wait()
 			s.Scan()
 		case <-s.done:
 			log.Debug().Str("service", "scanner").Msg("Stopped the scanner")

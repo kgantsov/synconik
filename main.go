@@ -87,6 +87,14 @@ func Run(cmd *cobra.Command, args []string) {
 		return
 	}
 
+	// Nothing can be mid-upload in a process that has just started, so any
+	// claim still in the database was left by a crash and would otherwise block
+	// its file from ever being uploaded.
+	if err := badgerStore.ClearClaims(); err != nil {
+		log.Error().Err(err).Msgf("Error clearing stale upload claims")
+		return
+	}
+
 	var uploadJobQueue chan uploader.Job
 	uploadJobQueue = make(chan uploader.Job)
 

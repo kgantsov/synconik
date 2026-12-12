@@ -3,6 +3,7 @@ package usecase
 import (
 	"os"
 	"path/filepath"
+	"sync"
 	"testing"
 	"time"
 
@@ -345,4 +346,153 @@ func TestUploadAssetAlreadyExists(t *testing.T) {
 	c.AssertNotCalled(t, "CreateAsset", mock.Anything, mock.Anything)
 	c.AssertNotCalled(t, "Upload", mock.Anything, mock.Anything, mock.Anything, mock.Anything)
 	c.AssertExpectations(t)
+}
+
+// TestUploadIfNotExistsUploadsOnceWhenPassesOverlap is the regression test for
+// duplicate uploads.
+//
+// The scanner re-walks the tree on a timer without waiting for the jobs it
+// queued, and a file is only recorded as synced once its transfer finishes. So
+// the same path arrived at `UploadIfNotExists` several times over, every caller
+// saw `ExistsFile` answer "no", and each `UploadAsset` minted a fresh Iconik
+// asset with its own storage UUID. Nothing overwrote anything: one 25 MB frame
+// reached the bucket seven times, and 18 of 21 day folders held duplicates.
+//
+// No sleeps and no timing assumptions: both callers reach `ClaimFile` before
+// either uploads, so one loses the claim; and in the unlikely event the first
+// finishes outright beforehand, the second sees `ExistsFile` and skips. Either
+// ordering gives one upload, which is the property being asserted.
+func TestUploadIfNotExistsUploadsOnceWhenPassesOverlap(t *testing.T) {
+	store, _, cleanup := setupTestDB(t)
+	defer cleanup()
+
+	info := makeTestFile(t, "image.jpg")
+	path := "2026/2026-05-23/" + info.Name()
+
+	cfg := &config.Config{
+		Scanner: config.ScannerConfig{Dir: "/data/originals/", Interval: 10},
+	}
+	storage, localStorage := testStorages()
+	c := client.NewMockClient()
+
+	ids := uploadIDs{
+		asset:        "47265105-BE2B-4C3F-8997-66BAB2893D0D",
+		format:       "EDEF4933-4CB5-4FFE-B55F-C00549AC164B",
+		cloudFileSet: "05BE6FD5-9B15-4C7D-8B54-5749239A89D4",
+		cloudFile:    "D025605F-CF64-4EE5-9F48-E6DD5D363473",
+		localFileSet: "LOCALFS-1234",
+		localFile:    "LOCALFILE-5678",
+	}
+	mockHappyUpload(c, "originals/2026/2026-05-23", "2026/2026-05-23/", "", info, ids)
+
+	// Two workers, each with its own use case — which is how the daemon runs
+	// them, so an in-memory guard on one instance would not have helped.
+	first := NewAssetUseCase(cfg, c, store, storage, localStorage)
+	second := NewAssetUseCase(cfg, c, store, storage, localStorage)
+
+	var wg sync.WaitGroup
+	wg.Add(2)
+	for _, uc := range []*AssetUseCase{first, second} {
+		go func(uc *AssetUseCase) {
+			defer wg.Done()
+			assert.NoError(t, uc.UploadIfNotExists(path, info))
+		}(uc)
+	}
+	wg.Wait()
+
+	// Counted off the recorded calls, because what matters is *how many* assets
+	// were created, not that one was: a duplicate upload is a second
+	// `CreateAsset`, each minting its own storage UUID.
+	creates := 0
+	for _, call := range c.Calls {
+		if call.Method == "CreateAsset" {
+			creates++
+		}
+	}
+	assert.Equal(
+		t, 1, creates,
+		"the same path must be uploaded once however many passes overlap",
+	)
+}
+
+// TestUploadIfNotExistsSkipsAClaimedPath is the deterministic half of the pair
+// above: with the claim already held, the upload must not happen at all.
+func TestUploadIfNotExistsSkipsAClaimedPath(t *testing.T) {
+	store, _, cleanup := setupTestDB(t)
+	defer cleanup()
+
+	info := makeTestFile(t, "image.jpg")
+	path := "2026/2026-05-23/" + info.Name()
+
+	cfg := &config.Config{
+		Scanner: config.ScannerConfig{Dir: "/data/originals/", Interval: 10},
+	}
+	storage, localStorage := testStorages()
+	c := client.NewMockClient()
+	uc := NewAssetUseCase(cfg, c, store, storage, localStorage)
+
+	// As if another worker were mid-transfer.
+	claimed, err := store.ClaimFile(path)
+	assert.NoError(t, err)
+	assert.True(t, claimed)
+
+	assert.NoError(t, uc.UploadIfNotExists(path, info))
+
+	// No expectations were registered on the mock, so any Iconik call would
+	// fail the test by itself; this says which one plainly.
+	assert.Empty(t, c.Calls, "a claimed path must not be uploaded again")
+}
+
+// TestUploadClaimIsReleasedAfterAFailedUpload checks that a claim is not a
+// verdict: a transfer that fails has to be retryable on the next pass, or one
+// network blip would strand the file forever.
+func TestUploadClaimIsReleasedAfterAFailedUpload(t *testing.T) {
+	store, _, cleanup := setupTestDB(t)
+	defer cleanup()
+
+	path := "2026/2026-05-23/image.jpg"
+
+	claimed, err := store.ClaimFile(path)
+	assert.NoError(t, err)
+	assert.True(t, claimed, "a free path is claimable")
+
+	again, err := store.ClaimFile(path)
+	assert.NoError(t, err)
+	assert.False(t, again, "a claimed path is not claimable twice")
+
+	assert.NoError(t, store.ReleaseFile(path))
+
+	after, err := store.ClaimFile(path)
+	assert.NoError(t, err)
+	assert.True(t, after, "a released path is claimable again")
+}
+
+// TestClearClaimsFreesEverything covers the startup sweep. A crash mid-upload
+// leaves a claim behind, and nothing else would ever remove it — the file would
+// look permanently in-flight and never be uploaded.
+func TestClearClaimsFreesEverything(t *testing.T) {
+	store, _, cleanup := setupTestDB(t)
+	defer cleanup()
+
+	for _, p := range []string{"a/1.arw", "a/2.arw", "b/3.arw"} {
+		claimed, err := store.ClaimFile(p)
+		assert.NoError(t, err)
+		assert.True(t, claimed)
+	}
+
+	// A synced file must survive the sweep: claims and records are different
+	// things, which is why they live in different buckets.
+	assert.NoError(t, store.SaveFile("a/1.arw", &entity.File{ID: "ASSET-1"}))
+
+	assert.NoError(t, store.ClearClaims())
+
+	for _, p := range []string{"a/1.arw", "a/2.arw", "b/3.arw"} {
+		claimed, err := store.ClaimFile(p)
+		assert.NoError(t, err)
+		assert.True(t, claimed, "%s should be claimable after the sweep", p)
+	}
+
+	exists, err := store.ExistsFile("a/1.arw")
+	assert.NoError(t, err)
+	assert.True(t, exists, "clearing claims must not touch synced files")
 }

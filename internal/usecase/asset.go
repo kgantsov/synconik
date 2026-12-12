@@ -53,14 +53,62 @@ func (uc *AssetUseCase) UploadIfNotExists(path string, info os.FileInfo) error {
 		return nil
 	}
 
-	file, err := uc.UploadAsset(path, info)
+	// Claimed *before* the upload, not after it.
+	//
+	// `SaveFile` below only runs once the transfer finishes, so until then
+	// `ExistsFile` still answers "no" — and the scanner re-walks the tree every
+	// 30 seconds without waiting for the jobs it queued. Every tick inside that
+	// window used to enqueue the same file again, and each `UploadAsset` mints a
+	// fresh Iconik asset with its own storage UUID, so nothing overwrote
+	// anything: one 25 MB frame reached the bucket seven times, and 18 of 21
+	// folders held duplicates.
+	claimed, err := uc.store.ClaimFile(path)
 	if err != nil {
 		return err
 	}
+	if !claimed {
+		log.Debug().
+			Str("service", "asset_usecase").
+			Str("path", path).
+			Msg("Upload already in progress, skipping")
+		return nil
+	}
 
-	err = uc.store.SaveFile(path, file)
+	file, err := uc.UploadAsset(path, info)
 	if err != nil {
-		log.Error().Err(err).Str("service", "asset_usecase").Msg("Error saving file")
+		// Released, because a failed upload is not a verdict — the next pass
+		// should try again. Nothing was recorded, so there is nothing to
+		// duplicate.
+		if releaseErr := uc.store.ReleaseFile(path); releaseErr != nil {
+			log.Error().
+				Err(releaseErr).
+				Str("service", "asset_usecase").
+				Str("path", path).
+				Msg("Error releasing upload claim")
+		}
+		return err
+	}
+
+	if err := uc.store.SaveFile(path, file); err != nil {
+		// Deliberately *not* released. The asset is in Iconik but unrecorded,
+		// so releasing would have the next pass upload it a second time —
+		// exactly the duplicate this claim exists to prevent. Holding the claim
+		// leaves the file unsynced-looking but unduplicated until the next
+		// restart clears claims, and says so loudly.
+		log.Error().
+			Err(err).
+			Str("service", "asset_usecase").
+			Str("path", path).
+			Msg("Uploaded but could not record it; holding the claim to avoid a duplicate")
+		return nil
+	}
+
+	if err := uc.store.ReleaseFile(path); err != nil {
+		log.Error().
+			Err(err).
+			Str("service", "asset_usecase").
+			Str("path", path).
+			Msg("Error releasing upload claim")
 	}
 
 	return nil
